@@ -15,11 +15,12 @@ $$
 and potentials as
 
 $$
-G(x) \approx \exp(c) N(x \mid m, L L^T),
+G(x) \approx \exp(c) N(y_* \mid H_* x + d_*, I),
 $$
 
-where $c$ matches the log potential at the expansion point and contributes to the
-log evidence when $L L^T$ is nonsingular on the active coordinates.
+where the unit-noise pseudo-observation has zero sensitivity in directions with
+zero retained curvature. The correction $c$ matches the log potential at the
+expansion point and contributes to the log evidence.
 
 See `cuthbertlib.linearize` for more details.
 
@@ -75,7 +76,7 @@ def build_filter(
             If False, then the filter is suitable for non-associative scan, but
             the user is free to use the `state` to extract the linearization points.
         rtol: The relative tolerance for the singular values of precision matrices
-            when passed to `symmetric_inv_sqrt` during linearization.
+            during linearization.
             Cutoff for small singular values; singular values smaller than
             `rtol * largest_singular_value` are treated as zero.
             The default is determined based on the floating point precision of the dtype.

@@ -1,6 +1,6 @@
 """Implements the non-associative linearized Taylor Kalman filter."""
 
-from jax import ShapeDtypeStruct, tree
+from jax import ShapeDtypeStruct, custom_jvp, hessian, tree, value_and_grad
 from jax import numpy as jnp
 
 from cuthbert.gaussian.taylor.types import (
@@ -14,9 +14,70 @@ from cuthbert.gaussian.utils import linearized_kalman_filter_state_dummy_elem
 from cuthbert.utils import dummy_tree_like
 from cuthbertlib.kalman import filtering
 from cuthbertlib.linalg import block_marginal_sqrt_cov
-from cuthbertlib.linearize import linearize_log_density, linearize_taylor
-from cuthbertlib.stats import multivariate_normal
+from cuthbertlib.linearize import linearize_log_density
 from cuthbertlib.types import Array, ArrayLike, ArrayTreeLike, KeyArray, LogDensity
+
+
+def _precision_spectrum(
+    precision: Array, rtol: float | None
+) -> tuple[Array, Array, Array, Array]:
+    """Return the eigenbasis and retained square-root and inverse-square-root spectra."""
+    eigenvalues, basis = jnp.linalg.eigh(precision)
+    # Match the singular-value magnitudes and cutoff used by symmetric_inv_sqrt.
+    magnitudes = jnp.abs(eigenvalues)
+    if rtol is None:
+        rtol = 10.0 * precision.shape[0] * float(jnp.finfo(precision.dtype).eps)
+    retained = magnitudes > rtol * magnitudes.max()
+    roots = jnp.sqrt(jnp.where(retained, magnitudes, 1.0))
+    return (
+        eigenvalues,
+        basis,
+        jnp.where(retained, roots, 0.0),
+        jnp.where(retained, 1.0 / roots, 0.0),
+    )
+
+
+@custom_jvp
+def _precision_factors(precision: Array, rtol: float | None) -> tuple[Array, Array]:
+    """Return the symmetric retained precision square root and its pseudoinverse."""
+    _, basis, roots, inv_roots = _precision_spectrum(precision, rtol)
+    return (basis * roots) @ basis.T, (basis * inv_roots) @ basis.T
+
+
+@_precision_factors.defjvp
+def _precision_factors_jvp(
+    primals: tuple[Array, float | None], tangents: tuple[Array, Array | None]
+) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
+    """Differentiate the spectral functions with a fixed retained spectrum."""
+    (precision, rtol), (precision_dot, _) = primals, tangents
+    eigenvalues, basis, roots, inv_roots = _precision_spectrum(precision, rtol)
+
+    # Use divided differences in the eigenbasis. For retained eigenvalues of
+    # the same sign, rationalize the square-root difference to handle repeats.
+    both_retained = (roots[:, None] > 0) & (roots[None, :] > 0)
+    signs = jnp.sign(eigenvalues)
+    same_sign_retained = both_retained & (signs[:, None] == signs[None, :])
+    root_sum = jnp.where(same_sign_retained, roots[:, None] + roots[None, :], 1.0)
+    gaps = eigenvalues[:, None] - eigenvalues[None, :]
+    safe_gaps = jnp.where(gaps != 0, gaps, 1.0)
+    root_slopes = jnp.where(
+        same_sign_retained,
+        signs[:, None] / root_sum,
+        (roots[:, None] - roots[None, :]) / safe_gaps,
+    )
+    inv_root_slopes = jnp.where(
+        both_retained,
+        -root_slopes * inv_roots[:, None] * inv_roots[None, :],
+        (inv_roots[:, None] - inv_roots[None, :]) / safe_gaps,
+    )
+    tangent_in_basis = basis.T @ ((precision_dot + precision_dot.T) * 0.5) @ basis
+
+    factors = (basis * roots) @ basis.T, (basis * inv_roots) @ basis.T
+    factor_tangents = (
+        basis @ (root_slopes * tangent_in_basis) @ basis.T,
+        basis @ (inv_root_slopes * tangent_in_basis) @ basis.T,
+    )
+    return factors, factor_tangents
 
 
 def process_observation(
@@ -25,27 +86,27 @@ def process_observation(
     rtol: float | None = None,
     ignore_nan_dims: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array]:
-    r"""Prepare a Gaussian observation for the Taylor Kalman update.
+    """Prepare a Gaussian observation for the Taylor Kalman update.
 
-    Returns a tuple with parameters for a Gaussian pseudo-observation. For
-    a `LogPotential` input, an additional correction term $\log G(x_0) - \log q(x_0)$
-    is computed, where $G$ is the potential and $q$ is the Gaussian pseudo-potential.
-    Adding this correction to the log normalizing constant ensures that constant factors
-    to the log normalizing constant are properly accounted for.
+    For a unary log potential, use a unit-noise pseudo-observation whose
+    observation matrix is the negative square root of the retained precision.
+    Directions with zero retained curvature have zero measurement sensitivity.
+    The additive correction matches the log potential at the linearization point
+    to preserve its scale when updating `log_normalizing_constant`.
 
     Args:
         observation_output: Either `(log_conditional_density, point, observation)`
             or `(log_potential, point)` for a unary observation potential.
-        rtol: Relative singular-value cutoff for inverting precision matrices
-            during linearization.
+        rtol: Relative singular-value cutoff for precision matrices during
+            linearization.
         ignore_nan_dims: Whether to treat coordinates with NaN on the diagonal
             of the precision matrix as missing.
 
     Returns:
         Tuple `(H, d, chol_R, y, correction)` with the observation matrix, offset,
             square-root noise covariance, observation or pseudo-observation, and
-            additive log-evidence correction. The correction is zero for conditional
-            densities, skipped observations, or singular or non-finite active factors.
+            additive log-evidence correction. Conditional densities and skipped
+            unary observations have zero correction.
     """
     if len(observation_output) == 3:
         observation_cond_log_density, linearization_point, observation = (
@@ -63,42 +124,27 @@ def process_observation(
     observation_log_potential, linearization_point = observation_output
     skip = jnp.isnan(linearization_point).all()
     anchor = jnp.where(skip, 0.0, linearization_point)
+    value, gradient = value_and_grad(observation_log_potential)(anchor)
+    precision = -hessian(observation_log_potential)(anchor)
+    missing = skip | (ignore_nan_dims & jnp.isnan(jnp.diag(precision)))
+    precision = jnp.where(missing[:, None] | missing[None, :], 0.0, precision)
+    anchor = jnp.where(missing, 0.0, anchor)
+    gradient = jnp.where(missing, 0.0, gradient)
 
-    def log_potential_with_value(x: ArrayLike) -> tuple[Array, Array]:
-        value = observation_log_potential(x)
-        return value, value
-
-    d, chol_R, value = linearize_taylor(
-        log_potential_with_value,
-        anchor,
-        has_aux=True,
-        rtol=rtol,
-        ignore_nan_dims=ignore_nan_dims,
+    root, inv_root = _precision_factors(precision, rtol)
+    observation = -inv_root @ gradient
+    # At the anchor the pseudo-observation has mean zero and unit noise.
+    correction = value + 0.5 * (
+        observation @ observation + anchor.size * jnp.log(2 * jnp.pi)
     )
-    # With H = -I and y = 0, the pseudo-observation residual is x - d.
-    H = -jnp.eye(d.shape[0])
-    missing = skip | (ignore_nan_dims & jnp.isnan(jnp.diag(chol_R)))
-    observation = jnp.where(missing, jnp.nan, 0.0)
-
-    # The active block of the Taylor factor is already lower triangular.
-    active_factor = jnp.where(missing[:, None] | missing[None, :], 0.0, chol_R)
-    apply_correction = (
-        ~skip
-        & jnp.isfinite(active_factor).all()
-        & jnp.all(missing | (jnp.diag(active_factor) != 0))
+    chol_R = jnp.eye(anchor.size, dtype=root.dtype)
+    return (
+        -root,
+        root @ anchor,
+        chol_R,
+        jnp.where(skip, jnp.nan, observation),
+        jnp.where(skip, 0.0, correction),
     )
-    # A padded coordinate has log density zero at residual zero.
-    ignored = missing | ~apply_correction
-    padding_scale = jnp.asarray((2 * jnp.pi) ** -0.5, dtype=chol_R.dtype)
-    factor = jnp.where(apply_correction, active_factor, 0.0) + jnp.diag(
-        jnp.where(ignored, padding_scale, 0.0)
-    )
-    residual = jnp.where(ignored, 0.0, anchor - d)
-    gaussian_value = multivariate_normal.logpdf(
-        residual, jnp.zeros_like(residual), factor, nan_support=False
-    )
-    correction = jnp.where(apply_correction, value - gaussian_value, 0.0)
-    return H, d, chol_R, observation, correction
 
 
 def init_prepare(

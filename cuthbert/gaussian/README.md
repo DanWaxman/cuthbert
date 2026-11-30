@@ -28,6 +28,8 @@ of the smoothing covariance.
 
 The distributions are exact for linear Gaussian state-space models, otherwise
 an approximation is induced depending on the `cuthbert` method used.
+The Taylor filter supports unary observation potentials with rank-deficient
+state-space curvature.
 
 ## Two-step smoothing distributions
 

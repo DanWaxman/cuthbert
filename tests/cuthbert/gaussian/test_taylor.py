@@ -7,7 +7,7 @@ import pytest
 from jax import Array, random
 
 from cuthbert import filter, smoother
-from cuthbert.gaussian import taylor
+from cuthbert.gaussian import kalman, taylor
 from cuthbert.gaussian.taylor.types import (
     GetDynamicsLogDensity,
     LogConditionalDensity,
@@ -497,6 +497,45 @@ def test_offline_filter_potential(seed, x_dim, num_time_steps):
         (des_means, des_covs, des_ells),
         rtol=1e-5,
         atol=1e-8,
+    )
+
+
+@pytest.mark.parametrize(
+    "associative,parallel", [(False, False), (True, False), (True, True)]
+)
+def test_rank_deficient_potential_matches_kalman(associative, parallel):
+    origin, identity = jnp.zeros(2), jnp.eye(2)
+    H, ys = jnp.ones((1, 2)), jnp.ones((1, 1))
+
+    kf = kalman.build_filter(
+        origin,
+        identity,
+        lambda _: (jnp.zeros_like(identity), origin, identity),
+        lambda y: (H, jnp.zeros(1), jnp.eye(1), y),
+    )
+
+    def log_prior(x):
+        return jax.scipy.stats.norm.logpdf(x).sum()
+
+    ekf = taylor.build_filter(
+        log_prior,
+        origin,
+        lambda state, y: (lambda prev, x: log_prior(x), origin, origin),
+        lambda state, y: (
+            lambda x: jax.scipy.stats.norm.logpdf(y - H @ x).sum(),
+            origin,
+        ),
+        associative=associative,
+    )
+    expected = filter(kf, ys, kf.init_prepare())
+    actual = filter(ekf, ys, ekf.init_prepare(), parallel=parallel)
+    expected_var = jnp.sum(expected.chol_cov[-1, 0] ** 2)
+    actual_var = jnp.sum(actual.chol_cov[-1, 0] ** 2)
+
+    chex.assert_trees_all_close(expected_var, jnp.array(2 / 3))
+    chex.assert_trees_all_close(
+        (actual_var, actual.log_normalizing_constant[-1]),
+        (expected_var, expected.log_normalizing_constant[-1]),
     )
 
 
